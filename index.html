@@ -1,0 +1,813 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Speak & Learn - Pronunciation Builder</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <style>
+        /* Base styling and animations */
+        body { margin: 0; font-family: system-ui, -apple-system, sans-serif; -webkit-tap-highlight-color: transparent; }
+        .fade-in { animation: fadeIn 0.4s ease-in-out; }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+        .decoration-wavy { text-decoration-style: wavy; }
+        
+        /* Loading Screen */
+        #loader {
+            position: fixed; top: 0; left: 0; width: 100vw; height: 100vh;
+            background: #f3f4f6; display: flex; flex-direction: column; align-items: center; justify-content: center;
+            font-size: 1.2rem; font-weight: bold; color: #6b7280; z-index: 9999; transition: opacity 0.5s;
+        }
+        .spinner { border: 4px solid #e5e7eb; border-top: 4px solid #3b82f6; border-radius: 50%; width: 40px; height: 40px; animation: spin 1s linear infinite; margin-bottom: 1rem; }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+    </style>
+</head>
+<body>
+
+    <!-- Loading Screen -->
+    <div id="loader">
+        <div class="spinner"></div>
+        <div id="loader-text">Connecting to Cloud Sync...</div>
+    </div>
+
+    <!-- Toast Notification -->
+    <div id="toast" class="fixed top-4 left-1/2 transform -translate-x-1/2 bg-black bg-opacity-80 text-white px-6 py-3 rounded-full shadow-lg z-50 transition-opacity duration-300 opacity-0 pointer-events-none"></div>
+
+    <!-- Auto-Save Indicator -->
+    <div id="save-indicator" class="fixed bottom-4 right-4 flex flex-col items-end transition-opacity duration-500 z-50 opacity-0 pointer-events-none">
+        <div id="save-msg-box" class="hidden bg-green-600 text-white px-4 py-2 rounded-lg shadow-lg font-bold flex items-center gap-2 mb-1">
+            <i data-lucide="cloud-lightning" class="w-4 h-4"></i> <span id="save-msg-text">Cloud Sync Complete</span>
+        </div>
+        <div id="save-time-box" class="hidden bg-white bg-opacity-90 text-gray-600 px-3 py-1 rounded-lg shadow-sm text-xs font-bold flex items-center gap-1 border border-gray-200">
+            <i data-lucide="check-circle" class="w-3 h-3 text-green-500"></i> Synced <span id="save-time-text"></span>
+        </div>
+    </div>
+
+    <!-- Main App Container -->
+    <div id="app-root" class="min-h-screen transition-colors duration-500"></div>
+
+<script type="module">
+/**
+ * ============================================================================
+ * 1. FIREBASE IMPORTS & SETUP
+ * ============================================================================
+ */
+import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+import { getFirestore, doc, setDoc, getDoc, collection, onSnapshot, deleteDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+// Cloud Storage Variables
+let app, auth, db, appId, currentUser;
+let isCloudActive = false;
+let isFirstLoad = true;
+
+/**
+ * ============================================================================
+ * 2. CONSTANTS & INITIAL STATE
+ * ============================================================================
+ */
+const GRADES = ['Kindergarten', 'Grade 1', 'Grade 2', 'Grade 3', 'Grade 4', 'Grade 5', 'Grade 6'];
+const THEMES = [
+    { id: 'cartoon', name: 'Disney / Cartoon (Blue)', bg: 'bg-blue-400', panel: 'bg-white', text: 'text-blue-900', button: 'bg-blue-500 hover:bg-blue-600' },
+    { id: 'mario', name: 'Super Mario (Red/Green)', bg: 'bg-red-500', panel: 'bg-yellow-50', text: 'text-red-900', button: 'bg-green-500 hover:bg-green-600' },
+    { id: 'sanrio', name: 'Sanrio / Cute (Pink)', bg: 'bg-pink-300', panel: 'bg-pink-50', text: 'text-pink-900', button: 'bg-pink-500 hover:bg-pink-600' },
+    { id: 'ghibli', name: 'Ghibli / Nature (Green)', bg: 'bg-green-300', panel: 'bg-green-50', text: 'text-green-900', button: 'bg-emerald-600 hover:bg-emerald-700' },
+    { id: 'demonslayer', name: 'Demon Slayer (Dark/Neon)', bg: 'bg-gray-900', panel: 'bg-gray-800', text: 'text-green-400', button: 'bg-purple-600 hover:bg-purple-700' }
+];
+const AVATARS = {
+    mario: ['🍄', '⭐️', '🐢', '🦖'], sanrio: ['🎀', '🐱', '🍮', '🐧'],
+    ghibli: ['🍃', '🐾', '🔥', '🐷'], demonslayer: ['⚔️', '👺', '🐗', '🦋']
+};
+
+const DEFAULT_STATE = { teacherPin: '1234', locked: false, theme: 'cartoon', students: [], activities: [], progress: [], deletedActivities: [] };
+window.state = JSON.parse(JSON.stringify(DEFAULT_STATE));
+
+// Link Mode Detection
+const urlParams = new URLSearchParams(window.location.search);
+const APP_MODE = urlParams.get('mode'); // 'student', 'teacher', or null
+
+window.currentView = 'HOME';
+if (APP_MODE === 'student') window.currentView = 'STUDENT_LOGIN';
+if (APP_MODE === 'teacher') window.currentView = 'TEACHER_LOGIN';
+
+// App Logic Variables
+window.activeUser = null;
+window.activeActivity = null;
+window.currentTeacherTab = 'STUDENTS';
+window.editingActivity = null;
+
+// Player specific state
+window.playerState = { index: 0, results: [], isFinished: false, isRecording: false, audioUrl: null, recognizedText: "", analysis: null, selectedMicId: null };
+window.mediaRecorderRef = null;
+window.audioChunksRef = [];
+window.recognitionRef = null;
+
+const generateId = () => Math.random().toString(36).substr(2, 9);
+
+/**
+ * ============================================================================
+ * 3. CLOUD SYNC & LOCAL CACHE LOGIC
+ * ============================================================================
+ */
+const initCloudStorage = async () => {
+    try {
+        const fbConfigRaw = typeof __firebase_config !== 'undefined' ? __firebase_config : null;
+        if (!fbConfigRaw) throw new Error("Firebase Config not found in environment.");
+        
+        const firebaseConfig = JSON.parse(fbConfigRaw);
+        app = initializeApp(firebaseConfig);
+        auth = getAuth(app);
+        db = getFirestore(app);
+        appId = typeof __app_id !== 'undefined' ? __app_id : 'pronunciation-default-app';
+
+        // Auth Sequence
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+            await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+            await signInAnonymously(auth);
+        }
+
+        onAuthStateChanged(auth, (user) => {
+            currentUser = user;
+            if (user) {
+                isCloudActive = true;
+                listenToCloud();
+            }
+        });
+    } catch(e) {
+        console.warn("Operating in Local-Only Mode (Cloud Sync Unavailable)", e);
+        finishLoading();
+    }
+};
+
+const listenToCloud = () => {
+    if (!currentUser) return;
+    const colRef = collection(db, 'artifacts', appId, 'public', 'data', 'pronunciation_docs');
+    
+    onSnapshot(colRef, (snapshot) => {
+        let newData = { settings: null, students: [], progress: [], activities: [] };
+        
+        snapshot.forEach(doc => {
+            const data = doc.data();
+            if (doc.id === '_settings') newData.settings = data;
+            else if (doc.id === '_students') newData.students = data.list || [];
+            else if (doc.id === '_progress') newData.progress = data.list || [];
+            else if (doc.id.startsWith('act_')) newData.activities.push(data);
+        });
+
+        // Merge incoming cloud data into state
+        if (newData.settings) {
+            window.state.teacherPin = newData.settings.teacherPin;
+            window.state.locked = newData.settings.locked;
+            window.state.theme = newData.settings.theme;
+        }
+        if (newData.students.length > 0) window.state.students = newData.students;
+        if (newData.progress.length > 0) window.state.progress = newData.progress;
+        
+        // Cloud Activities merge (respecting local edits if currently editing)
+        if (!window.editingActivity) {
+            window.state.activities = newData.activities;
+        }
+
+        // Save to local offline cache
+        localStorage.setItem('pronunciationLocalCache', JSON.stringify(window.state));
+
+        // Re-render UI ONLY if not actively recording or editing
+        if (!window.playerState.isRecording && !window.editingActivity) {
+            render();
+        }
+
+        if (isFirstLoad) {
+            isFirstLoad = false;
+            finishLoading();
+        }
+    }, (error) => {
+        console.error("Cloud Sync Error", error);
+        finishLoading(); // Fallback to local
+    });
+};
+
+const triggerAutoSave = () => {
+    // 1. Immediately save to Local Offline Cache
+    localStorage.setItem('pronunciationLocalCache', JSON.stringify(window.state));
+    
+    // 2. Debounce push to Cloud
+    clearTimeout(window.saveTimeout);
+    window.saveTimeout = setTimeout(async () => {
+        if (!isCloudActive || !currentUser) return; // Silent return if offline
+        
+        try {
+            const colRef = collection(db, 'artifacts', appId, 'public', 'data', 'pronunciation_docs');
+            
+            await setDoc(doc(colRef, '_settings'), { teacherPin: window.state.teacherPin, locked: window.state.locked, theme: window.state.theme });
+            await setDoc(doc(colRef, '_students'), { list: window.state.students });
+            await setDoc(doc(colRef, '_progress'), { list: window.state.progress });
+
+            for (const act of window.state.activities) {
+                await setDoc(doc(colRef, `act_${act.id}`), act);
+            }
+
+            // Cleanup deleted activities
+            if (window.state.deletedActivities && window.state.deletedActivities.length > 0) {
+                for (const id of window.state.deletedActivities) {
+                    await deleteDoc(doc(colRef, `act_${id}`));
+                }
+                window.state.deletedActivities = [];
+            }
+
+            showSaveIndicator();
+        } catch(e) {
+            console.error("Cloud push failed:", e);
+        }
+    }, 1000);
+};
+
+const showSaveIndicator = () => {
+    const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    document.getElementById('save-indicator').classList.remove('opacity-0');
+    document.getElementById('save-msg-box').classList.remove('hidden');
+    document.getElementById('save-time-box').classList.add('hidden');
+    setTimeout(() => {
+        document.getElementById('save-msg-box').classList.add('hidden');
+        document.getElementById('save-time-text').innerText = timeStr;
+        document.getElementById('save-time-box').classList.remove('hidden');
+    }, 2000);
+};
+
+const finishLoading = () => {
+    document.getElementById('loader').style.opacity = '0';
+    setTimeout(() => document.getElementById('loader').style.display = 'none', 500);
+    render();
+};
+
+/**
+ * ============================================================================
+ * 4. AUDIO & AI LOGIC
+ * ============================================================================
+ */
+window.analyzePronunciation = (target, spoken) => {
+    const cleanTarget = target.toLowerCase().replace(/[.,?!]/g, '').trim().split(/\s+/).filter(Boolean);
+    const cleanSpoken = spoken.toLowerCase().replace(/[.,?!]/g, '').trim().split(/\s+/).filter(Boolean);
+    if (cleanTarget.length === 0) return { percentage: 0, result: [] };
+
+    let correctCount = 0;
+    const result = cleanTarget.map(word => {
+        const isCorrect = cleanSpoken.includes(word);
+        if (isCorrect) correctCount++;
+        return { word, isCorrect };
+    });
+    return { percentage: Math.round((correctCount / cleanTarget.length) * 100), result };
+};
+
+window.playTargetAudio = () => {
+    const item = window.activeActivity.items[window.playerState.index];
+    if(item.audio) { new Audio(item.audio).play(); }
+    else {
+        const u = new SpeechSynthesisUtterance(item.text); u.lang = 'en-US';
+        const v = window.speechSynthesis.getVoices().find(v => v.lang === 'en-US' && v.name.includes('Google'));
+        if(v) u.voice = v;
+        window.speechSynthesis.speak(u);
+    }
+};
+
+window.loadMicrophones = async () => {
+    try {
+        await navigator.mediaDevices.getUserMedia({ audio: true });
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const mics = devices.filter(d => d.kind === 'audioinput');
+        const select = document.getElementById('mic-select');
+        const wrap = document.getElementById('mic-select-wrap');
+        if(select && wrap) {
+            select.innerHTML = mics.map(m => `<option value="${m.deviceId}" ${m.deviceId === window.playerState.selectedMicId ? 'selected' : ''}>${m.label || 'Microphone ' + (mics.indexOf(m)+1)}</option>`).join('');
+            wrap.classList.remove('hidden');
+        }
+    } catch(e) { alert("Could not load external microphones. Please check permissions."); }
+};
+
+window.toggleRecord = async (e) => {
+    if(e) e.preventDefault();
+    if(window.playerState.isRecording) {
+        stopPlayerSystems();
+        window.playerState.isRecording = false;
+        updatePlayerUI();
+        return;
+    }
+    
+    window.playerState.isRecording = true;
+    window.playerState.audioUrl = null;
+    window.playerState.recognizedText = "";
+    window.playerState.analysis = null;
+    updatePlayerUI();
+
+    try {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error("Browser does not support audio recording.");
+        
+        let audioConstraints = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+        if (window.playerState.selectedMicId) audioConstraints.deviceId = { exact: window.playerState.selectedMicId };
+        
+        let stream;
+        try { stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints }); } 
+        catch(err) { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+        
+        if(!window.playerState.isRecording) { stream.getTracks().forEach(t=>t.stop()); return; }
+
+        window.mediaRecorderRef = new MediaRecorder(stream);
+        window.audioChunksRef = [];
+        window.mediaRecorderRef.ondataavailable = e => window.audioChunksRef.push(e.data);
+        window.mediaRecorderRef.onstop = () => {
+            const blob = new Blob(window.audioChunksRef, { type: 'audio/webm' });
+            window.playerState.audioUrl = URL.createObjectURL(blob);
+            stream.getTracks().forEach(t=>t.stop());
+            updatePlayerUI();
+        };
+        window.mediaRecorderRef.start();
+
+        const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if(SR) {
+            window.recognitionRef = new SR();
+            window.recognitionRef.lang = 'en-US'; window.recognitionRef.interimResults = false; window.recognitionRef.maxAlternatives = 1;
+            window.recognitionRef.onresult = (ev) => {
+                const tx = ev.results[0][0].transcript;
+                window.playerState.recognizedText = tx;
+                const item = window.activeActivity.items[window.playerState.index];
+                if(item) window.playerState.analysis = window.analyzePronunciation(item.text, tx);
+                updatePlayerUI();
+            };
+            window.recognitionRef.onerror = (ev) => { 
+                if(ev.error==='not-allowed') alert("Microphone access is required!"); 
+                if(window.playerState.isRecording) { stopPlayerSystems(); window.playerState.isRecording = false; updatePlayerUI(); }
+            };
+            window.recognitionRef.onend = () => {
+                if(window.playerState.isRecording) { stopPlayerSystems(); window.playerState.isRecording = false; updatePlayerUI(); }
+            };
+            try { window.recognitionRef.start(); } catch(err){}
+        } else { console.warn("Speech Recognition API not supported."); }
+    } catch(e) {
+        alert(e.message || "Microphone required! Please check permissions."); 
+        window.playerState.isRecording = false; updatePlayerUI();
+    }
+};
+
+const stopPlayerSystems = () => {
+    if(window.mediaRecorderRef && window.mediaRecorderRef.state === "recording") window.mediaRecorderRef.stop();
+    if(window.recognitionRef) { try { window.recognitionRef.stop(); } catch(e){} }
+};
+
+window.playMyVoice = () => { if(window.playerState.audioUrl) new Audio(window.playerState.audioUrl).play(); };
+
+window.saveNext = () => {
+    const item = window.activeActivity.items[window.playerState.index];
+    window.playerState.results.push({ itemId: item.id, text: item.text, spoken: window.playerState.recognizedText, percentage: window.playerState.analysis ? window.playerState.analysis.percentage : 0 });
+    
+    if(window.playerState.index < window.activeActivity.items.length - 1) {
+        window.playerState.index++;
+        window.playerState.audioUrl = null; window.playerState.recognizedText = ""; window.playerState.analysis = null;
+        render();
+    } else {
+        window.playerState.isFinished = true;
+        finishActivityTask();
+        render();
+    }
+};
+
+const finishActivityTask = () => {
+    const score = Math.round(window.playerState.results.reduce((a,r)=>a+r.percentage, 0)/window.playerState.results.length);
+    const passed = score >= window.activeActivity.passingScore;
+    const prevAtt = window.state.progress.filter(p=>p.studentId===window.activeUser.id && p.activityId===window.activeActivity.id).length;
+    
+    window.state.progress.push({ id: generateId(), studentId: window.activeUser.id, activityId: window.activeActivity.id, score, attempts: prevAtt+1, passed, date: new Date().toISOString() });
+    
+    if(passed) {
+        const uIdx = window.state.students.findIndex(s=>s.id===window.activeUser.id);
+        if(uIdx>=0){
+            window.state.students[uIdx].totalStars++;
+            const allIcons = Object.values(AVATARS).flat();
+            window.state.students[uIdx].avatars = allIcons.slice(0, Math.min(window.state.students[uIdx].totalStars+1, allIcons.length));
+            window.activeUser = window.state.students[uIdx];
+        }
+    }
+    triggerAutoSave();
+};
+
+window.retryActivity = () => { window.playerState = { index: 0, results: [], isFinished: false, isRecording: false, audioUrl: null, recognizedText: "", analysis: null, selectedMicId: null }; render(); };
+
+/**
+ * ============================================================================
+ * 5. UI RENDERING & DOM MANIPULATION
+ * ============================================================================
+ */
+window.showToast = (msg) => {
+    const t = document.getElementById('toast');
+    t.innerText = msg; t.classList.remove('opacity-0');
+    setTimeout(() => t.classList.add('opacity-0'), 3000);
+};
+
+const getTheme = () => THEMES.find(t => t.id === window.state.theme) || THEMES[0];
+
+window.setView = (view) => {
+    window.currentView = view;
+    if(view !== 'ACTIVITY_PLAYER') stopPlayerSystems();
+    render();
+};
+
+const render = () => {
+    const root = document.getElementById('app-root');
+    const theme = getTheme();
+    root.className = `min-h-screen font-sans transition-colors duration-500 ${theme.bg}`;
+    
+    let html = '';
+    if (window.currentView === 'HOME') html = renderHome(theme);
+    else if (window.currentView === 'TEACHER_LOGIN') html = renderTeacherLogin(theme);
+    else if (window.currentView === 'TEACHER_DASH') html = renderTeacherDash(theme);
+    else if (window.currentView === 'STUDENT_LOGIN') html = renderStudentLogin(theme);
+    else if (window.currentView === 'STUDENT_DASH') html = renderStudentDash(theme);
+    else if (window.currentView === 'ACTIVITY_PLAYER') html = renderActivityPlayer(theme);
+    
+    root.innerHTML = `<div class="fade-in w-full h-full">${html}</div>`;
+    lucide.createIcons();
+    window.scrollTo(0, 0);
+};
+
+const renderHome = (theme) => `
+    <div class="flex flex-col items-center justify-center min-h-screen p-4">
+        <div class="${theme.panel} p-8 rounded-3xl shadow-2xl max-w-2xl w-full text-center border-4 border-white">
+            <h1 class="text-5xl font-extrabold mb-4 ${theme.text}">🗣️ Speak & Learn!</h1>
+            <p class="text-xl mb-8 ${theme.text} opacity-80">American English Pronunciation Standard</p>
+            <div class="flex flex-col sm:flex-row gap-6 justify-center">
+                <button onclick="setView('STUDENT_LOGIN')" class="flex-1 py-6 px-8 rounded-2xl text-white text-2xl font-bold shadow-lg transform hover:scale-105 transition-all ${theme.button}">👧👦 Student Start</button>
+                <button onclick="setView('TEACHER_LOGIN')" class="flex-1 py-6 px-8 rounded-2xl bg-gray-700 text-white text-2xl font-bold shadow-lg transform hover:scale-105 transition-all hover:bg-gray-800">
+                    👩‍🏫 Teacher Admin ${window.state.locked ? '<i data-lucide="lock" class="inline w-6 h-6 ml-2"></i>' : ''}
+                </button>
+            </div>
+        </div>
+    </div>`;
+
+window.handleTeacherLogin = (e) => {
+    e.preventDefault();
+    const pin = document.getElementById('t-pin').value;
+    if (!window.state.locked || pin === window.state.teacherPin) setView('TEACHER_DASH');
+    else document.getElementById('t-err').classList.remove('hidden');
+};
+
+const renderTeacherLogin = (theme) => {
+    if (!window.state.locked) { setTimeout(() => setView('TEACHER_DASH'), 10); return ''; }
+    return `
+    <div class="flex items-center justify-center min-h-screen p-4">
+        <div class="${theme.panel} p-8 rounded-2xl shadow-xl max-w-sm w-full text-center">
+            <i data-lucide="lock" class="mx-auto mb-4 w-12 h-12 ${theme.text}"></i>
+            <h2 class="text-2xl font-bold mb-4 ${theme.text}">Teacher Access</h2>
+            <form onsubmit="handleTeacherLogin(event)">
+                <input id="t-pin" type="password" placeholder="Enter PIN" class="w-full p-3 text-center text-xl rounded-lg border-2 border-gray-300 mb-4 focus:outline-none focus:border-blue-500 text-black">
+                <p id="t-err" class="text-red-500 mb-4 hidden">Incorrect PIN</p>
+                <div class="flex gap-2">
+                    ${APP_MODE !== 'teacher' ? `<button type="button" onclick="setView('HOME')" class="flex-1 p-3 bg-gray-300 text-gray-800 rounded-lg font-bold">Cancel</button>` : ''}
+                    <button type="submit" class="flex-1 p-3 text-white rounded-lg font-bold ${theme.button}">Enter</button>
+                </div>
+            </form>
+        </div>
+    </div>`;
+};
+
+window.setTeacherTab = (tab) => { window.currentTeacherTab = tab; window.editingActivity = null; render(); };
+
+const renderTeacherDash = (theme) => `
+    <div class="flex flex-col md:flex-row h-screen bg-gray-100 font-sans text-gray-800">
+        <div class="w-full md:w-64 bg-gray-900 text-white flex flex-col shadow-xl flex-shrink-0">
+            <div class="p-6 border-b border-gray-700 flex items-center gap-2 text-blue-400">
+                <i data-lucide="settings" class="w-6 h-6"></i><h2 class="text-2xl font-bold">Dashboard</h2>
+            </div>
+            <nav class="flex-1 p-4 space-y-2 overflow-y-auto">
+                ${['STUDENTS', 'ACTIVITIES', 'PROGRESS', 'SETTINGS'].map(tab => `
+                    <button onclick="setTeacherTab('${tab}')" class="w-full flex items-center gap-3 p-3 rounded-lg transition-colors text-left ${window.currentTeacherTab === tab ? 'bg-blue-600 text-white font-bold' : 'text-gray-300 hover:bg-gray-800'}">
+                        <i data-lucide="${tab==='STUDENTS'?'users':tab==='ACTIVITIES'?'book-open':tab==='PROGRESS'?'bar-chart':'settings'}" class="w-5 h-5"></i>
+                        ${tab.charAt(0) + tab.slice(1).toLowerCase().replace('s', tab==='PROGRESS'?'s':'s').replace('tings', 'tings & Links')}
+                    </button>
+                `).join('')}
+            </nav>
+            <div class="p-4 border-t border-gray-700 space-y-3">
+                <button onclick="setView('STUDENT_LOGIN')" class="w-full py-2 bg-blue-600 hover:bg-blue-700 rounded flex items-center justify-center gap-2 font-bold text-white transition-colors"><i data-lucide="users" class="w-4 h-4"></i> Switch to Student</button>
+                ${APP_MODE !== 'teacher' ? `<button onclick="setView('HOME')" class="w-full py-2 bg-red-600 hover:bg-red-700 rounded flex items-center justify-center gap-2 font-bold text-white transition-colors"><i data-lucide="home" class="w-4 h-4"></i> Exit to Home</button>` : ''}
+            </div>
+        </div>
+        <div class="flex-1 overflow-y-auto p-4 md:p-8 bg-gray-50 h-full w-full">
+            ${window.currentTeacherTab === 'STUDENTS' ? renderTStudents() : ''}
+            ${window.currentTeacherTab === 'ACTIVITIES' ? renderTActivities() : ''}
+            ${window.currentTeacherTab === 'PROGRESS' ? renderTProgress() : ''}
+            ${window.currentTeacherTab === 'SETTINGS' ? renderTSettings() : ''}
+        </div>
+    </div>`;
+
+window.tAddStudent = (e) => {
+    e.preventDefault(); const name = document.getElementById('t-s-name').value.trim(); const grade = document.getElementById('t-s-grade').value;
+    if(!name) return;
+    window.state.students.push({ id: generateId(), name, grade, avatars: ['🍄'], activeAvatar: '🍄', totalStars: 0 });
+    triggerAutoSave(); render(); window.showToast(`Added ${name}`);
+};
+window.tRemoveStudent = (id) => { window.state.students = window.state.students.filter(s => s.id !== id); triggerAutoSave(); render(); };
+window.tViewAsStudent = (id) => { window.activeUser = window.state.students.find(s=>s.id===id); setView('STUDENT_DASH'); };
+
+const renderTStudents = () => `
+    <div class="max-w-4xl mx-auto">
+        <h2 class="text-3xl font-bold mb-6 text-gray-800">Class List Manager</h2>
+        <div class="bg-white p-6 rounded-xl shadow-md mb-8 border border-gray-200">
+            <h3 class="text-xl font-bold mb-4">Add New Student</h3>
+            <form onsubmit="tAddStudent(event)" class="flex flex-col sm:flex-row gap-4">
+                <input id="t-s-name" type="text" placeholder="Student Name" class="flex-1 p-3 border rounded-lg focus:ring-2 focus:ring-blue-500">
+                <select id="t-s-grade" class="p-3 border rounded-lg bg-gray-50 focus:ring-2 focus:ring-blue-500">${GRADES.map(g => `<option value="${g}">${g}</option>`).join('')}</select>
+                <button type="submit" class="bg-blue-600 text-white px-6 py-3 rounded-lg font-bold hover:bg-blue-700 flex items-center justify-center gap-2"><i data-lucide="plus" class="w-5 h-5"></i> Add</button>
+            </form>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+            ${GRADES.map(g => {
+                const sList = window.state.students.filter(s => s.grade === g);
+                if(!sList.length) return '';
+                return `
+                <div class="bg-white p-5 rounded-xl shadow border border-gray-200">
+                    <h3 class="text-lg font-bold border-b pb-2 mb-3 text-blue-800">${g}</h3>
+                    <ul class="space-y-2">
+                        ${sList.map(s => `
+                        <li class="flex justify-between items-center p-2 hover:bg-gray-50 rounded border-b border-gray-100 last:border-0">
+                            <span class="font-medium text-gray-700">${s.activeAvatar} ${s.name}</span>
+                            <div class="flex gap-2 items-center">
+                                <button onclick="tViewAsStudent('${s.id}')" class="text-blue-600 hover:bg-blue-100 px-3 py-1 rounded text-sm font-bold transition-colors">View as Student</button>
+                                <button onclick="tRemoveStudent('${s.id}')" class="text-red-500 hover:bg-red-100 p-1 rounded transition-colors"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
+                            </div>
+                        </li>`).join('')}
+                    </ul>
+                </div>`;
+            }).join('')}
+        </div>
+    </div>`;
+
+window.tCreateActivity = () => { window.editingActivity = { id: generateId(), title: '', instructions: '', grade: GRADES[0], passingScore: 80, items: [] }; render(); };
+window.tDeleteActivity = (id) => { 
+    if(confirm("Delete this activity?")) { 
+        window.state.activities = window.state.activities.filter(a=>a.id!==id); 
+        window.state.deletedActivities = window.state.deletedActivities || [];
+        window.state.deletedActivities.push(id);
+        triggerAutoSave(); render(); 
+    }
+};
+window.tEditActivity = (id) => { window.editingActivity = JSON.parse(JSON.stringify(window.state.activities.find(a=>a.id===id))); render(); };
+window.tCancelEdit = () => { window.editingActivity = null; render(); };
+window.tSaveActivity = () => {
+    if(!window.editingActivity.title) return window.showToast("Title is required!");
+    const exists = window.state.activities.findIndex(a => a.id === window.editingActivity.id);
+    if(exists >= 0) window.state.activities[exists] = window.editingActivity;
+    else window.state.activities.push(window.editingActivity);
+    window.editingActivity = null; triggerAutoSave(); window.showToast("Activity Saved to Cloud!"); render();
+};
+window.tUpdateField = (field, val) => { window.editingActivity[field] = val; };
+window.tAddItem = () => { window.editingActivity.items.push({ id: generateId(), text: '', type: 'word', image: null, audio: null }); render(); };
+window.tRemoveItem = (idx) => { window.editingActivity.items.splice(idx, 1); render(); };
+window.tUpdateItemText = (idx, val) => { window.editingActivity.items[idx].text = val; };
+window.tUploadFile = (e, idx, field) => {
+    const file = e.target.files[0];
+    if(file) {
+        const reader = new FileReader();
+        reader.onload = () => { window.editingActivity.items[idx][field] = reader.result; render(); };
+        reader.readAsDataURL(file);
+    }
+};
+
+const renderTActivities = () => {
+    if(window.editingActivity) {
+        return `
+        <div class="max-w-4xl mx-auto bg-white p-4 sm:p-8 rounded-xl shadow-lg border border-gray-200">
+            <div class="flex justify-between items-center mb-6 border-b pb-4">
+                <h2 class="text-2xl font-bold text-gray-800">Activity Editor</h2>
+                <div class="flex gap-2"><button onclick="tCancelEdit()" class="px-4 py-2 bg-gray-200 text-gray-700 font-bold rounded-lg hover:bg-gray-300">Cancel</button><button onclick="tSaveActivity()" class="px-6 py-2 bg-green-600 text-white font-bold rounded-lg hover:bg-green-700">Save to Cloud</button></div>
+            </div>
+            <div class="grid grid-cols-2 gap-6 mb-8">
+                <div class="col-span-2"><label class="block text-sm font-bold text-gray-700 mb-1">Title</label><input type="text" value="${window.editingActivity.title}" oninput="tUpdateField('title', this.value)" class="w-full p-3 border rounded-lg" placeholder="Activity Title"></div>
+                <div class="col-span-2"><label class="block text-sm font-bold text-gray-700 mb-1">Instructions</label><textarea oninput="tUpdateField('instructions', this.value)" class="w-full p-3 border rounded-lg h-24" placeholder="Instructions">${window.editingActivity.instructions}</textarea></div>
+                <div><label class="block text-sm font-bold text-gray-700 mb-1">Grade Level</label><select onchange="tUpdateField('grade', this.value)" class="w-full p-3 border rounded-lg">${GRADES.map(g => `<option value="${g}" ${window.editingActivity.grade===g?'selected':''}>${g}</option>`).join('')}</select></div>
+                <div><label class="block text-sm font-bold text-gray-700 mb-1">Passing Score</label><select onchange="tUpdateField('passingScore', parseInt(this.value))" class="w-full p-3 border rounded-lg">${[...Array(10)].map((_,i) => `<option value="${(i+1)*10}" ${window.editingActivity.passingScore===(i+1)*10?'selected':''}>${(i+1)*10}%</option>`).join('')}</select></div>
+            </div>
+            <h3 class="text-xl font-bold mb-4 border-b pb-2">Vocabulary Words / Sentences</h3>
+            <div class="space-y-4 mb-6">
+                ${window.editingActivity.items.map((item, idx) => `
+                <div class="p-4 bg-gray-50 border border-gray-200 rounded-lg relative">
+                    <button onclick="tRemoveItem(${idx})" class="absolute top-4 right-4 text-red-500 hover:bg-red-100 p-1 rounded"><i data-lucide="trash-2" class="w-5 h-5"></i></button>
+                    <div class="flex flex-col gap-4 pr-10">
+                        <div><label class="block text-xs font-bold text-gray-500 uppercase">Target Text</label><input type="text" value="${item.text.replace(/"/g, '&quot;')}" oninput="tUpdateItemText(${idx}, this.value)" class="w-full p-2 border rounded font-medium text-lg text-black" placeholder="Word or sentence..."></div>
+                        <div class="flex gap-4">
+                            <div class="flex-1 bg-white p-3 border rounded border-dashed flex flex-col items-center justify-center relative cursor-pointer hover:bg-gray-50"><input type="file" accept="image/*" onchange="tUploadFile(event, ${idx}, 'image')" class="absolute inset-0 opacity-0 cursor-pointer">${item.image ? `<img src="${item.image}" class="h-16 object-contain mb-2">` : '<i data-lucide="image" class="w-6 h-6 text-gray-400 mb-1"></i>'}<span class="text-xs text-gray-500 font-bold">${item.image ? "Change Image" : "Upload Image"}</span></div>
+                            <div class="flex-1 bg-white p-3 border rounded border-dashed flex flex-col items-center justify-center relative cursor-pointer hover:bg-gray-50"><input type="file" accept="audio/*" onchange="tUploadFile(event, ${idx}, 'audio')" class="absolute inset-0 opacity-0 cursor-pointer">${item.audio ? `<div class="text-green-500 mb-1 flex items-center gap-1"><i data-lucide="check-circle" class="w-5 h-5"></i> Loaded</div>` : '<i data-lucide="volume-2" class="w-6 h-6 text-gray-400 mb-1"></i>'}<span class="text-xs text-gray-500 font-bold">${item.audio ? "Change Audio" : "Custom Audio"}</span><span class="text-[10px] text-gray-400 mt-1 block">Blank = AI Voice</span></div>
+                        </div>
+                    </div>
+                </div>`).join('')}
+                ${window.editingActivity.items.length === 0 ? '<p class="text-gray-500 italic text-sm">No items added yet.</p>' : ''}
+            </div>
+            <button onclick="tAddItem()" class="w-full py-4 border-2 border-dashed border-blue-400 text-blue-600 font-bold rounded-xl hover:bg-blue-50 flex items-center justify-center gap-2"><i data-lucide="plus" class="w-5 h-5"></i> Add Word / Sentence</button>
+        </div>`;
+    }
+
+    return `
+    <div class="max-w-5xl mx-auto">
+        <div class="flex flex-col sm:flex-row justify-between items-center mb-6 gap-4">
+            <h2 class="text-3xl font-bold text-gray-800">Learning Activities</h2>
+            <button onclick="tCreateActivity()" class="bg-blue-600 text-white px-5 py-2 rounded-lg font-bold hover:bg-blue-700 flex items-center gap-2"><i data-lucide="plus" class="w-5 h-5"></i> Create</button>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+            ${window.state.activities.map(a => `
+            <div class="bg-white rounded-xl shadow-md border border-gray-200 overflow-hidden flex flex-col">
+                <div class="bg-blue-100 p-4 border-b border-blue-200"><h3 class="font-bold text-xl text-blue-900 truncate">${a.title}</h3><p class="text-sm text-blue-700 font-medium">${a.grade} • Pass: ${a.passingScore}%</p></div>
+                <div class="p-4 flex-1"><p class="text-gray-600 text-sm line-clamp-2 mb-2">${a.instructions || "No instructions."}</p><p class="text-xs font-bold text-gray-400 uppercase tracking-wider">${a.items.length} Items</p></div>
+                <div class="bg-gray-50 p-3 flex justify-between border-t border-gray-200"><button onclick="tEditActivity('${a.id}')" class="text-blue-600 font-medium px-3 py-1 bg-blue-50 rounded">Edit</button><button onclick="tDeleteActivity('${a.id}')" class="text-red-600 font-medium px-3 py-1 bg-red-50 rounded">Delete</button></div>
+            </div>`).join('')}
+            ${window.state.activities.length === 0 ? '<div class="col-span-full p-10 text-center border-2 border-dashed border-gray-300 rounded-xl text-gray-500">No activities yet.</div>' : ''}
+        </div>
+    </div>`;
+};
+
+const renderTProgress = () => `
+    <div class="max-w-5xl mx-auto bg-white p-8 rounded-xl shadow border border-gray-200">
+        <h2 class="text-3xl font-bold mb-6 text-gray-800">Student Progress Dashboard <span class="text-sm font-normal text-gray-500 ml-2">(Live Sync 🟢)</span></h2>
+        <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse min-w-[600px]">
+                <thead><tr class="bg-gray-100 text-gray-600 border-b-2 border-gray-300"><th class="p-3 font-bold">Student</th><th class="p-3 font-bold">Activity</th><th class="p-3 font-bold">Score</th><th class="p-3 font-bold">Attempts</th><th class="p-3 font-bold">Status</th></tr></thead>
+                <tbody>
+                    ${[...window.state.progress].reverse().map(p => {
+                        const st = window.state.students.find(s=>s.id===p.studentId);
+                        const ac = window.state.activities.find(a=>a.id===p.activityId);
+                        return `<tr class="border-b hover:bg-gray-50"><td class="p-3 font-medium">${st?.name || 'Unknown'}</td><td class="p-3 text-gray-600">${ac?.title || 'Deleted'}</td><td class="p-3 font-bold text-blue-600">${p.score}%</td><td class="p-3 text-gray-500">${p.attempts}</td><td class="p-3">${p.passed ? '<span class="bg-green-100 text-green-700 px-2 py-1 rounded text-xs font-bold uppercase">Passed</span>' : '<span class="bg-red-100 text-red-700 px-2 py-1 rounded text-xs font-bold uppercase">Try Again</span>'}</td></tr>`;
+                    }).join('')}
+                    ${window.state.progress.length === 0 ? '<tr><td colSpan="5" class="p-6 text-center text-gray-500 italic">No progress data yet.</td></tr>' : ''}
+                </tbody>
+            </table>
+        </div>
+    </div>`;
+
+window.tSetTheme = (id) => { window.state.theme = id; triggerAutoSave(); window.showToast("Theme Updated!"); render(); };
+window.tToggleLock = () => { window.state.locked = !window.state.locked; triggerAutoSave(); render(); };
+window.tSetPin = (val) => { window.state.teacherPin = val; triggerAutoSave(); };
+window.tCopyLink = (mode) => {
+    const url = window.location.origin + window.location.pathname + '?mode=' + mode;
+    navigator.clipboard.writeText(url).then(() => window.showToast("Link Copied!"));
+};
+
+const renderTSettings = () => {
+    const teacherUrl = window.location.origin + window.location.pathname + '?mode=teacher';
+    const studentUrl = window.location.origin + window.location.pathname + '?mode=student';
+    return `
+    <div class="max-w-3xl mx-auto space-y-6">
+        <h2 class="text-3xl font-bold mb-6 text-gray-800">Settings & Links</h2>
+        
+        <div class="bg-white p-6 rounded-xl shadow border border-gray-200 border-l-4 border-l-blue-500">
+            <h3 class="text-xl font-bold mb-4 flex items-center gap-2 border-b pb-2"><i data-lucide="link" class="w-5 h-5 text-blue-500"></i> Shareable Links</h3>
+            <p class="text-sm text-gray-600 mb-4">Share these unique links to ensure students bypass the admin dashboard.</p>
+            <div class="space-y-4">
+                <div><p class="text-sm font-bold text-gray-700">Student Link (Safe Mode)</p><div class="flex gap-2 mt-1"><input type="text" readonly value="${studentUrl}" class="flex-1 p-2 border rounded bg-gray-50 text-gray-500 text-sm"><button onclick="tCopyLink('student')" class="bg-blue-600 text-white px-4 py-2 rounded hover:bg-blue-700 font-bold text-sm">Copy</button></div></div>
+                <div><p class="text-sm font-bold text-gray-700">Teacher Admin Link</p><div class="flex gap-2 mt-1"><input type="text" readonly value="${teacherUrl}" class="flex-1 p-2 border rounded bg-gray-50 text-gray-500 text-sm"><button onclick="tCopyLink('teacher')" class="bg-gray-600 text-white px-4 py-2 rounded hover:bg-gray-700 font-bold text-sm">Copy</button></div></div>
+            </div>
+        </div>
+
+        <div class="bg-white p-6 rounded-xl shadow border border-gray-200">
+            <h3 class="text-xl font-bold mb-4 flex items-center gap-2 border-b pb-2"><i data-lucide="image" class="w-5 h-5"></i> App Theme</h3>
+            <div class="grid grid-cols-2 sm:grid-cols-3 gap-4">
+                ${THEMES.map(t => `<button onclick="tSetTheme('${t.id}')" class="p-4 rounded-xl border-4 text-left font-bold transition-all ${window.state.theme===t.id ? 'border-blue-500 shadow-md scale-105' : 'border-transparent bg-gray-100'}"><div class="w-full h-8 rounded mb-2 ${t.bg}"></div><span class="text-sm text-gray-800">${t.name}</span></button>`).join('')}
+            </div>
+        </div>
+        <div class="bg-white p-6 rounded-xl shadow border border-gray-200">
+            <h3 class="text-xl font-bold mb-4 flex items-center gap-2 border-b pb-2"><i data-lucide="lock" class="w-5 h-5"></i> Security</h3>
+            <div class="flex items-center justify-between p-4 bg-gray-50 rounded-lg border">
+                <div><p class="font-bold text-gray-800">Lock Student Mode</p><p class="text-sm text-gray-500">Prevent bypass from main screen.</p></div>
+                <button onclick="tToggleLock()" class="px-4 py-2 rounded font-bold text-white transition-colors ${window.state.locked?'bg-red-500':'bg-green-500'}">${window.state.locked ? "🔒 Locked" : "🔓 Unlocked"}</button>
+            </div>
+            <div class="mt-4 flex gap-4"><input type="text" value="${window.state.teacherPin}" oninput="tSetPin(this.value)" class="p-2 border rounded font-mono font-bold text-center w-32" maxlength="6"><p class="text-sm text-gray-500 self-center">Current PIN</p></div>
+        </div>
+    </div>`;
+};
+
+window.sHandleLogin = (e) => {
+    e.preventDefault();
+    const name = document.getElementById('s-name').value.trim().toLowerCase();
+    const student = window.state.students.find(s => s.name.toLowerCase() === name);
+    if(student){ window.activeUser = student; setView('STUDENT_DASH'); }
+    else window.showToast("Name not found! Check spelling.");
+};
+
+const renderStudentLogin = (theme) => `
+    <div class="flex items-center justify-center min-h-screen p-4">
+        <div class="${theme.panel} p-8 rounded-3xl shadow-2xl max-w-md w-full text-center border-4 border-white">
+            <h2 class="text-3xl font-bold mb-6 ${theme.text}">Who is playing?</h2>
+            <form onsubmit="sHandleLogin(event)">
+                <input id="s-name" type="text" placeholder="Enter your full name..." class="w-full p-4 text-center text-2xl rounded-xl border-4 border-gray-200 mb-6 focus:outline-none focus:border-blue-500 text-black" required>
+                <div class="flex gap-4">
+                    ${APP_MODE !== 'student' ? `<button type="button" onclick="setView('HOME')" class="w-1/3 p-4 bg-gray-300 text-gray-800 rounded-xl font-bold text-lg hover:bg-gray-400 transition-colors">Back</button>` : ''}
+                    <button type="submit" class="${APP_MODE !== 'student' ? 'w-2/3' : 'w-full'} p-4 text-white rounded-xl font-bold text-xl shadow-md ${theme.button}">Let's Go! 🚀</button>
+                </div>
+            </form>
+        </div>
+    </div>`;
+
+window.sChangeAvatar = (avatar) => {
+    window.activeUser.activeAvatar = avatar;
+    const idx = window.state.students.findIndex(s=>s.id===window.activeUser.id);
+    if(idx>=0) window.state.students[idx] = window.activeUser;
+    triggerAutoSave(); window.showToast("Avatar Updated!"); render();
+};
+window.sStartActivity = (actId) => { window.activeActivity = window.state.activities.find(a=>a.id===actId); setView('ACTIVITY_PLAYER'); };
+
+const renderStudentDash = (theme) => {
+    if(!window.activeUser) { setView('STUDENT_LOGIN'); return ''; }
+    const myActs = window.state.activities.filter(a => a.grade === window.activeUser.grade);
+
+    const avatarHtml = Object.values(AVATARS).flat().map((icon, idx) => {
+        const isUnlocked = window.activeUser.avatars.includes(icon) || window.activeUser.totalStars >= idx;
+        return `<button ${isUnlocked?'':'disabled'} onclick="sChangeAvatar('${icon}')" class="text-3xl p-2 rounded-xl transition-transform ${window.activeUser.activeAvatar===icon?'bg-white shadow-md scale-110 border-2 border-current':'hover:bg-black hover:bg-opacity-10'} ${!isUnlocked?'opacity-30 grayscale cursor-not-allowed':''}">${isUnlocked ? icon : '🔒'}</button>`;
+    }).join('');
+
+    const actsHtml = myActs.length === 0 
+        ? `<div class="${theme.panel} p-10 rounded-3xl text-center font-bold opacity-70 ${theme.text}">No tasks assigned right now! Come back later.</div>`
+        : myActs.map(act => {
+            const record = [...window.state.progress].reverse().find(p => p.activityId === act.id && p.studentId === window.activeUser.id);
+            const passed = record?.passed;
+            return `<div class="${theme.panel} p-6 rounded-3xl shadow-lg border-4 border-white border-opacity-50 flex flex-col sm:flex-row items-center gap-6 transform transition hover:-translate-y-1"><div class="w-16 h-16 rounded-full flex items-center justify-center text-3xl shadow-inner ${passed?'bg-green-100 text-green-500':'bg-white text-blue-500'}">${passed?'✅':'📝'}</div><div class="flex-1 text-center sm:text-left"><h3 class="text-2xl font-extrabold ${theme.text} mb-1">${act.title}</h3><p class="text-sm font-bold opacity-70 ${theme.text} line-clamp-1">${act.instructions}</p>${record ? `<p class="text-xs font-bold mt-2 ${passed?'text-green-600':'text-red-500'}">Score: ${record.score}% • Attempts: ${record.attempts}</p>` : ''}</div><button onclick="sStartActivity('${act.id}')" class="px-6 py-4 rounded-2xl text-white font-extrabold text-lg shadow-lg w-full sm:w-auto ${theme.button}">${passed ? 'Play Again' : 'Start Mission'} 🚀</button></div>`;
+        }).join('');
+
+    return `
+    <div class="min-h-screen p-4 sm:p-8">
+        <div class="max-w-4xl mx-auto ${theme.panel} p-6 rounded-3xl shadow-xl flex flex-col md:flex-row items-center justify-between mb-8 border-4 border-white border-opacity-50">
+            <div class="flex items-center gap-4 mb-4 md:mb-0"><div class="text-6xl bg-white p-2 rounded-full shadow-inner">${window.activeUser.activeAvatar}</div><div><h1 class="text-3xl font-extrabold ${theme.text}">Hi, ${window.activeUser.name}!</h1><p class="font-bold opacity-75 ${theme.text}">${window.activeUser.grade} • Stars: ⭐ ${window.activeUser.totalStars || 0}</p></div></div>
+            <button onclick="setView('${APP_MODE === 'student' ? 'STUDENT_LOGIN' : 'HOME'}')" class="px-6 py-3 bg-red-500 hover:bg-red-600 text-white font-bold rounded-full shadow-md flex items-center gap-2">Logout</button>
+        </div>
+        <div class="max-w-4xl mx-auto grid grid-cols-1 lg:grid-cols-3 gap-8">
+            <div class="${theme.panel} p-6 rounded-3xl shadow-xl border-4 border-white border-opacity-50 h-fit"><h2 class="text-xl font-extrabold mb-4 border-b-2 pb-2 ${theme.text} border-current border-opacity-20">Character</h2><div class="grid grid-cols-4 gap-2">${avatarHtml}</div><p class="text-xs mt-4 font-bold opacity-70 text-center ${theme.text}">Pass to unlock!</p></div>
+            <div class="lg:col-span-2 space-y-4"><h2 class="text-3xl font-extrabold text-white drop-shadow-md mb-2">Your Tasks</h2>${actsHtml}</div>
+        </div>
+    </div>`;
+};
+
+window.updatePlayerUI = () => {
+    if(window.playerState.isFinished) return;
+    const item = window.activeActivity.items[window.playerState.index];
+    const txtCont = document.getElementById('player-text-cont');
+    if(txtCont && window.playerState.analysis) txtCont.innerHTML = window.playerState.analysis.result.map(r => `<span class="${r.isCorrect ? 'text-green-500' : 'text-red-500 underline decoration-wavy decoration-red-300'}">${r.word}</span>`).join(' ');
+    else if(txtCont) txtCont.innerHTML = `<span>${item.text}</span>`;
+
+    const fbCont = document.getElementById('player-feedback-cont');
+    if(fbCont && window.playerState.analysis) fbCont.innerHTML = `<div class="mt-4 p-4 rounded-2xl border-2 w-full max-w-lg ${window.playerState.analysis.percentage > 80 ? 'bg-green-50 border-green-200' : 'bg-red-50 border-red-200'} mx-auto"><p class="font-bold text-xl mb-1 ${window.playerState.analysis.percentage > 80 ? 'text-green-600' : 'text-red-600'}">Match: ${window.playerState.analysis.percentage}%</p>${window.playerState.analysis.percentage < 100 ? `<p class="text-sm font-bold text-gray-600 bg-white p-2 rounded inline-block shadow-sm">💡 Tip: Focus on the <span class="text-red-500 underline">red words</span>.</p>` : ''}</div>`;
+    else if(fbCont) fbCont.innerHTML = '';
+
+    const micBtn = document.getElementById('player-mic-btn');
+    if(micBtn) micBtn.className = `w-24 h-24 rounded-full flex items-center justify-center text-white shadow-xl transform transition-transform cursor-pointer select-none mx-auto ${window.playerState.isRecording ? 'bg-red-500 animate-pulse scale-110' : 'bg-red-400 hover:bg-red-500 active:scale-95'}`;
+    const micText = document.getElementById('player-mic-text');
+    if(micText) micText.innerText = window.playerState.isRecording ? "Tap to Stop" : "Tap to Record";
+    
+    const replayBtn = document.getElementById('player-replay-btn');
+    if(replayBtn) window.playerState.audioUrl && !window.playerState.isRecording ? replayBtn.classList.remove('hidden') : replayBtn.classList.add('hidden');
+
+    const nextBtn = document.getElementById('player-next-btn');
+    if(nextBtn) {
+        if(window.playerState.analysis) { nextBtn.className = `flex flex-col items-center justify-center p-4 rounded-2xl transition-colors font-bold group bg-green-500 hover:bg-green-600 text-white shadow-lg transform hover:-translate-y-1`; nextBtn.disabled = false; }
+        else { nextBtn.className = `flex flex-col items-center justify-center p-4 rounded-2xl transition-colors font-bold group bg-gray-200 text-gray-400 cursor-not-allowed`; nextBtn.disabled = true; }
+    }
+};
+
+const renderActivityPlayer = (theme) => {
+    if(!window.activeActivity || window.activeActivity.items.length === 0) return `<div class="flex items-center justify-center min-h-screen"><div class="${theme.panel} p-8 rounded-3xl text-center shadow-xl"><h2 class="text-2xl font-bold mb-4">No words!</h2><button onclick="setView('STUDENT_DASH')" class="px-6 py-3 rounded-xl text-white font-bold ${theme.button}">Go Back</button></div></div>`;
+    if(window.playerState.isFinished) {
+        const score = Math.round(window.playerState.results.reduce((a,r)=>a+r.percentage, 0)/window.playerState.results.length);
+        const passed = score >= window.activeActivity.passingScore;
+        return `<div class="flex items-center justify-center min-h-screen p-4"><div class="${theme.panel} p-10 rounded-3xl shadow-2xl max-w-2xl w-full text-center border-4 border-white"><div class="text-8xl mb-4">${passed ? '🏆' : '💪'}</div><h2 class="text-5xl font-extrabold mb-4 ${passed ? 'text-green-500' : 'text-orange-500'}">${passed ? "Mission Complete!" : "Good Try!"}</h2><p class="text-2xl font-bold mb-6 ${theme.text}">Score: <span class="text-4xl">${score}%</span></p><p class="text-lg font-bold opacity-75 mb-8 ${theme.text}">${passed ? "Awesome! You got rewards!" : `You need ${window.activeActivity.passingScore}% to pass.`}</p><div class="flex gap-4 justify-center">${!passed ? `<button onclick="retryActivity()" class="px-8 py-4 rounded-2xl text-white font-bold text-xl ${theme.button}">Try Again</button>` : ''}<button onclick="setView('STUDENT_DASH')" class="px-8 py-4 rounded-2xl bg-gray-400 hover:bg-gray-500 text-white font-bold text-xl shadow-md">Dashboard</button></div></div></div>`;
+    }
+    const item = window.activeActivity.items[window.playerState.index];
+    return `
+    <div class="flex flex-col min-h-screen p-4 sm:p-8">
+        <div class="flex justify-between items-center mb-8 bg-white bg-opacity-20 p-4 rounded-2xl"><button onclick="setView('STUDENT_DASH')" class="px-4 py-2 bg-white rounded-xl font-bold shadow ${theme.text}">Exit</button><div class="flex-1 text-center"><h2 class="text-white text-2xl font-extrabold">${window.activeActivity.title}</h2><p class="text-white font-bold">${window.playerState.index + 1} / ${window.activeActivity.items.length}</p></div><div class="w-16"></div></div>
+        <div class="max-w-3xl mx-auto w-full flex-1 flex flex-col ${theme.panel} rounded-3xl shadow-2xl overflow-hidden border-4 border-white">
+            <div class="flex-1 p-8 flex flex-col items-center justify-center text-center">${item.image ? `<img src="${item.image}" class="h-48 object-contain mb-6 rounded-xl shadow-sm bg-white p-2">` : ''}<div class="mb-8 w-full"><h3 class="text-sm font-bold uppercase tracking-widest opacity-50 mb-2 text-gray-500">Read this:</h3><div id="player-text-cont" class="text-4xl sm:text-5xl font-extrabold leading-tight ${theme.text} flex flex-wrap justify-center gap-x-2"><span>${item.text}</span></div></div><div id="player-feedback-cont" class="w-full"></div></div>
+            <div class="bg-gray-50 p-6 border-t-2 border-gray-100 grid grid-cols-1 sm:grid-cols-3 gap-4 items-center text-center">
+                <button onclick="playTargetAudio()" class="flex flex-col items-center justify-center p-4 bg-blue-100 text-blue-700 rounded-2xl hover:bg-blue-200 transition-colors font-bold group"><div class="bg-white p-3 rounded-full shadow-sm mb-2"><i data-lucide="volume-2" class="w-6 h-6"></i></div>Listen</button>
+                <div class="flex flex-col items-center justify-center select-none"><div id="player-mic-btn" onclick="toggleRecord(event)" class="w-24 h-24 rounded-full flex items-center justify-center text-white shadow-xl transform transition-transform active:scale-95 cursor-pointer bg-red-400 hover:bg-red-500"><i data-lucide="mic" class="w-10 h-10"></i></div><p id="player-mic-text" class="mt-3 font-bold text-gray-500 uppercase text-xs">Tap to Record</p><button id="player-replay-btn" onclick="playMyVoice()" class="hidden mt-2 text-xs font-bold text-blue-500 bg-blue-50 px-3 py-1 rounded-full"><i data-lucide="play" class="inline w-3 h-3"></i> Replay</button><button onclick="loadMicrophones()" class="mt-2 text-[10px] text-gray-400 hover:text-gray-600 underline">Change Mic</button><div id="mic-select-wrap" class="hidden mt-1 w-full flex justify-center"><select id="mic-select" onchange="window.playerState.selectedMicId = this.value" class="text-[10px] p-1 border rounded w-full max-w-[120px] text-gray-600 truncate bg-white shadow-sm"></select></div></div>
+                <button id="player-next-btn" onclick="saveNext()" disabled class="flex flex-col items-center justify-center p-4 rounded-2xl transition-colors font-bold group bg-gray-200 text-gray-400 cursor-not-allowed"><div class="p-3 rounded-full mb-2 bg-white bg-opacity-20"><i data-lucide="arrow-right" class="w-6 h-6"></i></div>${window.playerState.index < window.activeActivity.items.length - 1 ? 'Next Word' : 'Finish'}</button>
+            </div>
+        </div>
+    </div>`;
+};
+
+/**
+ * ============================================================================
+ * 6. BOOTSTRAP APP
+ * ============================================================================
+ */
+window.onload = async () => {
+    try {
+        const localCache = localStorage.getItem('pronunciationLocalCache');
+        if (localCache) {
+            window.state = JSON.parse(localCache);
+        }
+    } catch(e) { console.error('Failed to load local cache:', e); }
+    
+    // Boot Firebase - will override state via snapshot if online
+    initCloudStorage();
+};
+
+</script>
+</body>
+</html>
